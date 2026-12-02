@@ -55,6 +55,7 @@ type cachedWriter struct {
 	store   persistence.CacheStore
 	expire  time.Duration
 	key     string
+	data    []byte
 }
 
 var _ gin.ResponseWriter = &cachedWriter{}
@@ -64,6 +65,13 @@ CreateKey generates a cache key for the given string using the package-specific 
 */
 func CreateKey(u string) string {
 	return generateCacheKey(PageCachePrefix, u)
+}
+
+/*
+pageCacheKey generates the cache key for a page request.
+*/
+func pageCacheKey(c *gin.Context) string {
+	return CreateKey(c.Request.URL.RequestURI())
 }
 
 /*
@@ -114,7 +122,12 @@ func newCachedWriter(
 	writer gin.ResponseWriter,
 	key string,
 ) *cachedWriter {
-	return &cachedWriter{writer, 0, false, store, expire, key}
+	return &cachedWriter{
+		ResponseWriter: writer,
+		store:          store,
+		expire:         expire,
+		key:            key,
+	}
 }
 
 /*
@@ -147,6 +160,8 @@ If a previous cache entry exists, it appends the new data to the cached data.
 func (w *cachedWriter) Write(data []byte) (int, error) {
 	ret, err := w.ResponseWriter.Write(data)
 	if err == nil {
+		w.data = append(w.data, data...)
+
 		store := w.store
 		var cache responseCache
 		if err := store.Get(w.key, &cache); err == nil {
@@ -173,18 +188,38 @@ func (w *cachedWriter) Write(data []byte) (int, error) {
 WriteString writes a string to the underlying ResponseWriter and caches the response if status < 300.
 */
 func (w *cachedWriter) WriteString(data string) (n int, err error) {
-	ret, err := w.ResponseWriter.WriteString(data)
-	// Cache responses with a status code < 300
-	if err == nil && w.Status() < 300 {
-		store := w.store
-		val := responseCache{
-			w.Status(),
-			w.Header(),
-			[]byte(data),
-		}
-		_ = store.Set(w.key, val, w.expire)
+	return w.Write([]byte(data))
+}
+
+/*
+snapshot captures the response written through this writer.
+*/
+func (w *cachedWriter) snapshot() responseCache {
+	status := w.ResponseWriter.Status()
+	if status == 0 {
+		status = w.status
 	}
-	return ret, err
+	return responseCache{
+		Status: status,
+		Header: w.Header().Clone(),
+		Data:   append([]byte(nil), w.data...),
+	}
+}
+
+/*
+writeCachedResponse replays a cached response with the same status and body
+that were produced by the origin handler.
+*/
+func writeCachedResponse(w gin.ResponseWriter, cache responseCache, includeHeader bool) {
+	w.WriteHeader(cache.Status)
+	if includeHeader {
+		for k, vals := range cache.Header {
+			for _, v := range vals {
+				w.Header().Set(k, v)
+			}
+		}
+	}
+	_, _ = w.Write(cache.Data)
 }
 
 /*
@@ -204,18 +239,11 @@ If a cached response exists, it is written directly; otherwise, the request proc
 func SiteCache(store persistence.CacheStore, expire time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var cache responseCache
-		url := c.Request.URL
-		key := CreateKey(url.RequestURI())
+		key := pageCacheKey(c)
 		if err := store.Get(key, &cache); err != nil {
 			c.Next()
 		} else {
-			c.Writer.WriteHeader(cache.Status)
-			for k, vals := range cache.Header {
-				for _, v := range vals {
-					c.Writer.Header().Set(k, v)
-				}
-			}
-			_, _ = c.Writer.Write(cache.Data)
+			writeCachedResponse(c.Writer, cache, true)
 		}
 	}
 }
@@ -231,32 +259,41 @@ func CachePage(
 	handle gin.HandlerFunc,
 ) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var cache responseCache
-		url := c.Request.URL
-		key := CreateKey(url.RequestURI())
-		if err := store.Get(key, &cache); err != nil {
-			if !errors.Is(err, persistence.ErrCacheMiss) {
-				log.Println(err.Error())
-			}
-			// Replace writer with cachedWriter to intercept response
-			writer := newCachedWriter(store, expire, c.Writer, key)
-			c.Writer = writer
-			handle(c)
-
-			// Drop caches of aborted contexts
-			if c.IsAborted() {
-				_ = store.Delete(key)
-			}
-		} else {
-			c.Writer.WriteHeader(cache.Status)
-			for k, vals := range cache.Header {
-				for _, v := range vals {
-					c.Writer.Header().Set(k, v)
-				}
-			}
-			_, _ = c.Writer.Write(cache.Data)
-		}
+		cachePage(c, store, expire, pageCacheKey(c), handle, true, true)
 	}
+}
+
+/*
+cachePage serves a page from cache or executes the handler using the supplied key.
+*/
+func cachePage(
+	c *gin.Context,
+	store persistence.CacheStore,
+	expire time.Duration,
+	key string,
+	handle gin.HandlerFunc,
+	includeHeader bool,
+	deleteAborted bool,
+) responseCache {
+	var cache responseCache
+	if err := store.Get(key, &cache); err != nil {
+		if !errors.Is(err, persistence.ErrCacheMiss) {
+			log.Println(err.Error())
+		}
+		// Replace writer with cachedWriter to intercept response
+		writer := newCachedWriter(store, expire, c.Writer, key)
+		c.Writer = writer
+		handle(c)
+
+		// Drop caches of aborted contexts
+		if deleteAborted && c.IsAborted() {
+			_ = store.Delete(key)
+		}
+		return writer.snapshot()
+	} else {
+		writeCachedResponse(c.Writer, cache, includeHeader)
+	}
+	return cache
 }
 
 // CachePageWithoutQuery is a decorator that caches responses ignoring GET query parameters.
@@ -269,30 +306,13 @@ func CachePageWithoutQuery(
 	handle gin.HandlerFunc,
 ) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var cache responseCache
-		key := CreateKey(c.Request.URL.Path)
-		if err := store.Get(key, &cache); err != nil {
-			if !errors.Is(err, persistence.ErrCacheMiss) {
-				log.Println(err.Error())
-			}
-			// Replace writer with cachedWriter to intercept response
-			writer := newCachedWriter(store, expire, c.Writer, key)
-			c.Writer = writer
-			handle(c)
-		} else {
-			c.Writer.WriteHeader(cache.Status)
-			for k, vals := range cache.Header {
-				for _, v := range vals {
-					c.Writer.Header().Set(k, v)
-				}
-			}
-			_, _ = c.Writer.Write(cache.Data)
-		}
+		cachePage(c, store, expire, CreateKey(c.Request.URL.Path), handle, true, false)
 	}
 }
 
-// CachePageAtomic is a decorator that wraps CachePage with a mutex to ensure atomic access.
-// This prevents concurrent requests from generating duplicate cache entries for the same resource.
+// CachePageAtomic is a decorator that coalesces concurrent cache misses for the same cache key.
+// Requests with the same key wait for the first request to populate the cache, while requests with
+// different keys execute concurrently.
 //
 //nolint:revive // exported func name kept for API compatibility
 func CachePageAtomic(
@@ -300,12 +320,31 @@ func CachePageAtomic(
 	expire time.Duration,
 	handle gin.HandlerFunc,
 ) gin.HandlerFunc {
-	var m sync.Mutex
-	p := CachePage(store, expire, handle)
+	var group requestGroup
 	return func(c *gin.Context) {
-		m.Lock()
-		defer m.Unlock()
-		p(c)
+		key := pageCacheKey(c)
+		for {
+			leader, result := group.Do(key, func() responseCache {
+				return cachePage(c, store, expire, key, handle, true, true)
+			})
+			if leader {
+				return
+			}
+
+			var cache responseCache
+			if err := store.Get(key, &cache); err == nil {
+				writeCachedResponse(c.Writer, cache, true)
+				return
+			} else if !errors.Is(err, persistence.ErrCacheMiss) {
+				log.Println(err.Error())
+			}
+			if result.valid {
+				writeCachedResponse(c.Writer, result.cache, true)
+				return
+			}
+			// The leading request did not produce a cache entry, for example because
+			// the handler returned an error. Try again as the leading request.
+		}
 	}
 }
 
@@ -320,25 +359,6 @@ func CachePageWithoutHeader(
 	handle gin.HandlerFunc,
 ) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var cache responseCache
-		url := c.Request.URL
-		key := CreateKey(url.RequestURI())
-		if err := store.Get(key, &cache); err != nil {
-			if !errors.Is(err, persistence.ErrCacheMiss) {
-				log.Println(err.Error())
-			}
-			// Replace writer with cachedWriter to intercept response
-			writer := newCachedWriter(store, expire, c.Writer, key)
-			c.Writer = writer
-			handle(c)
-
-			// Drop caches of aborted contexts
-			if c.IsAborted() {
-				_ = store.Delete(key)
-			}
-		} else {
-			c.Writer.WriteHeader(cache.Status)
-			_, _ = c.Writer.Write(cache.Data)
-		}
+		cachePage(c, store, expire, pageCacheKey(c), handle, false, true)
 	}
 }

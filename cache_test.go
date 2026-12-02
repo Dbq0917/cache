@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,6 +109,212 @@ func TestCachePageAtomic(t *testing.T) {
 		v := <-outp
 		assert.Equal(t, "OK", v)
 	}
+}
+
+func TestCachePageAtomicSameKey(t *testing.T) {
+	store := persistence.NewInMemoryStore(60 * time.Second)
+	const (
+		requests = 20
+		body     = "atomic response"
+		status   = http.StatusMultiStatus
+	)
+
+	var calls atomic.Int32
+	router := gin.New()
+	router.GET("/atomic", CachePageAtomic(store, time.Second*5, func(c *gin.Context) {
+		calls.Add(1)
+		c.String(status, body)
+	}))
+
+	start := make(chan struct{})
+	responses := make(chan *httptest.ResponseRecorder, requests)
+	var wg sync.WaitGroup
+	wg.Add(requests)
+	for range requests {
+		go func() {
+			defer wg.Done()
+			<-start
+			responses <- performRequest(http.MethodGet, "/atomic", router)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(responses)
+
+	assert.Equal(t, int32(1), calls.Load())
+	for response := range responses {
+		assert.Equal(t, status, response.Code)
+		assert.Equal(t, body, response.Body.String())
+	}
+}
+
+func TestCachePageAtomicDifferentKeys(t *testing.T) {
+	store := persistence.NewInMemoryStore(60 * time.Second)
+	started := make(chan string, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+	t.Cleanup(releaseAll)
+
+	router := gin.New()
+	router.GET("/atomic", CachePageAtomic(store, time.Second*5, func(c *gin.Context) {
+		started <- c.Request.URL.RequestURI()
+		<-release
+		c.String(http.StatusOK, c.Request.URL.RequestURI())
+	}))
+
+	const requests = 2
+	responses := make(chan *httptest.ResponseRecorder, requests)
+	var wg sync.WaitGroup
+	wg.Add(requests)
+	for _, target := range []string{"/atomic?page=one", "/atomic?page=two"} {
+		go func() {
+			defer wg.Done()
+			responses <- performRequest(http.MethodGet, target, router)
+		}()
+	}
+
+	for range requests {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			releaseAll()
+			wg.Wait()
+			t.Fatal("requests with different cache keys did not run concurrently")
+		}
+	}
+	releaseAll()
+	wg.Wait()
+	close(responses)
+
+	assert.ElementsMatch(
+		t,
+		[]string{"/atomic?page=one", "/atomic?page=two"},
+		[]string{
+			(<-responses).Body.String(),
+			(<-responses).Body.String(),
+		},
+	)
+}
+
+func TestCachePageAtomicFailureReleasesWaiters(t *testing.T) {
+	store := persistence.NewInMemoryStore(60 * time.Second)
+	var calls atomic.Int32
+	originStarted := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	var releaseOnce sync.Once
+	releaseOrigin := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+	t.Cleanup(releaseOrigin)
+
+	router := gin.New()
+	router.GET("/atomic", CachePageAtomic(store, time.Second*5, func(c *gin.Context) {
+		calls.Add(1)
+		startedOnce.Do(func() {
+			close(originStarted)
+		})
+		<-release
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+	}))
+
+	const requests = 8
+	start := make(chan struct{})
+	responses := make(chan *httptest.ResponseRecorder, requests)
+	var wg sync.WaitGroup
+	wg.Add(requests)
+	for range requests {
+		go func() {
+			defer wg.Done()
+			<-start
+			responses <- performRequest(http.MethodGet, "/atomic", router)
+		}()
+	}
+	close(start)
+	<-originStarted
+	time.Sleep(50 * time.Millisecond)
+	releaseOrigin()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiters were not released after the origin request failed")
+	}
+	close(responses)
+
+	assert.Equal(t, int32(1), calls.Load())
+	for response := range responses {
+		assert.Equal(t, http.StatusServiceUnavailable, response.Code)
+	}
+}
+
+func TestCachePageAtomicWaitsForCompleteOriginResponse(t *testing.T) {
+	store := persistence.NewInMemoryStore(60 * time.Second)
+	const (
+		body   = "first-second"
+		status = http.StatusMultiStatus
+	)
+
+	partialWrite := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	router := gin.New()
+	router.GET("/atomic", CachePageAtomic(store, time.Second*5, func(c *gin.Context) {
+		calls.Add(1)
+		c.Writer.WriteHeader(status)
+		_, _ = c.Writer.Write([]byte("first-"))
+		close(partialWrite)
+		<-release
+		_, _ = c.Writer.Write([]byte("second"))
+	}))
+
+	responses := make(chan *httptest.ResponseRecorder, 2)
+	go func() {
+		responses <- performRequest(http.MethodGet, "/atomic", router)
+	}()
+	<-partialWrite
+	go func() {
+		responses <- performRequest(http.MethodGet, "/atomic", router)
+	}()
+
+	close(release)
+	first := <-responses
+	second := <-responses
+
+	assert.Equal(t, int32(1), calls.Load())
+	for _, response := range []*httptest.ResponseRecorder{first, second} {
+		assert.Equal(t, status, response.Code)
+		assert.Equal(t, body, response.Body.String())
+	}
+}
+
+func TestCachePageAtomicWriteStringMatchesOrigin(t *testing.T) {
+	store := persistence.NewInMemoryStore(60 * time.Second)
+	router := gin.New()
+	router.GET("/atomic", CachePageAtomic(store, time.Second*5, func(c *gin.Context) {
+		c.Writer.WriteHeader(http.StatusMultiStatus)
+		_, _ = c.Writer.WriteString("first-")
+		_, _ = c.Writer.WriteString("second")
+	}))
+
+	origin := performRequest(http.MethodGet, "/atomic", router)
+	hit := performRequest(http.MethodGet, "/atomic", router)
+
+	assert.Equal(t, http.StatusMultiStatus, origin.Code)
+	assert.Equal(t, http.StatusMultiStatus, hit.Code)
+	assert.Equal(t, origin.Body.String(), hit.Body.String())
 }
 
 func TestCachePageWithoutHeader(t *testing.T) {
